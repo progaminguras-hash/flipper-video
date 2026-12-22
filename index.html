@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="description" content="Read NFC tags and share their NDEF records from your browser.">
+  <title>FLIPPER — NFC READ</title>
+  <style>
+    :root{color-scheme:dark;--fg:#ff8200;--hi:#ffb347;--dim:#7a3e00;--line:#2a1400;--bg:#000}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:var(--bg);color:var(--fg);font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.5px;text-transform:uppercase}
+    main{width:min(100%,560px);min-height:100vh;margin:auto;padding:calc(18px + env(safe-area-inset-top)) 16px calc(28px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px}
+    header{display:flex;justify-content:space-between;align-items:center;padding:8px 0 16px;border-bottom:1px solid var(--line);color:var(--hi);letter-spacing:3px}
+    h1{font-size:clamp(22px,7vw,32px);letter-spacing:5px;margin:12px 0 0;color:var(--hi)}
+    .intro{margin:0;color:var(--dim);font-size:11px;line-height:1.7}
+    .panel{border:1px solid var(--line);background:#0a0600;padding:14px;line-height:1.7;font-size:12px}
+    .panel b{display:block;color:var(--hi);margin-bottom:4px;letter-spacing:1px}
+    .actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    button{min-height:48px;padding:12px;background:#0a0600;border:1px solid var(--fg);color:var(--fg);font:inherit;letter-spacing:1px;text-transform:uppercase;cursor:pointer}
+    button:active,button.active{background:var(--fg);color:#000}
+    button:disabled{opacity:.5;cursor:wait}
+    textarea{width:100%;min-height:100px;padding:12px;background:#050300;border:1px solid var(--dim);color:var(--fg);font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-transform:none;letter-spacing:0;resize:vertical}
+    textarea:focus,button:focus-visible{outline:2px solid var(--hi);outline-offset:2px}
+    .records{display:flex;flex-direction:column;gap:8px}
+    .record{border:1px solid var(--dim);padding:10px;background:#080400;word-break:break-word;text-transform:none;letter-spacing:0;line-height:1.5}
+    .record strong{display:block;margin-bottom:5px;color:var(--hi);font-size:10px;text-transform:uppercase;letter-spacing:1px}
+    .muted{color:var(--dim);font-size:10px;line-height:1.7}
+    #toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%);max-width:90vw;padding:10px 14px;background:#000;border:1px solid var(--fg);color:var(--fg);text-align:center;opacity:0;pointer-events:none;transition:opacity .2s}
+    #toast.show{opacity:1}
+    [hidden]{display:none!important}
+  </style>
+</head>
+<body>
+  <main>
+    <header><span>FLIPPER</span><span>NFC / 01</span></header>
+    <h1>READ &amp; SHARE</h1>
+    <p class="intro">Read NDEF records from a nearby NFC tag. Sharing is always started by you; tag data is not uploaded.</p>
+
+    <section class="panel" aria-live="polite">
+      <b>READER STATUS</b>
+      <span id="status">Checking browser support…</span>
+    </section>
+
+    <div class="actions">
+      <button id="scan" type="button">START SCAN</button>
+      <button id="share" type="button" hidden>SHARE READ</button>
+    </div>
+
+    <section id="manual-section" class="panel">
+      <b>MANUAL INPUT</b>
+      <p class="muted">If Web NFC is unavailable, paste a tag value here to share it as a manual record.</p>
+      <label class="muted" for="manual">TEXT, URL, OR EVEN-LENGTH HEX</label>
+      <textarea id="manual" placeholder="Paste NFC data…" autocomplete="off" spellcheck="false"></textarea>
+      <button id="add-manual" type="button" style="width:100%;margin-top:8px">ADD MANUAL RECORD</button>
+    </section>
+
+    <section id="result" class="panel" hidden>
+      <b id="result-title">LAST TAG</b>
+      <div id="tag-meta" class="muted"></div>
+      <div id="records" class="records" style="margin-top:10px"></div>
+    </section>
+
+    <p class="muted">WEB NFC REQUIRES HTTPS AND A SUPPORTED BROWSER, USUALLY CHROME ON ANDROID. iOS SAFARI DOES NOT EXPOSE WEB NFC.</p>
+  </main>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (() => {
+      const status = document.getElementById('status');
+      const scanButton = document.getElementById('scan');
+      const shareButton = document.getElementById('share');
+      const result = document.getElementById('result');
+      const tagMeta = document.getElementById('tag-meta');
+      const recordsEl = document.getElementById('records');
+      const manualInput = document.getElementById('manual');
+      let latestRead = null;
+      let scanController = null;
+      let toastTimer;
+
+      function toast(message){
+        const el = document.getElementById('toast');
+        el.textContent = message;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+      }
+
+      function decodeRecord(record){
+        if (!record.data) return '(empty)';
+        const bytes = new Uint8Array(record.data);
+        const decoder = new TextDecoder();
+        if (record.recordType === 'text' && bytes.length){
+          const languageLength = bytes[0] & 0x3f;
+          const encoding = bytes[0] & 0x80 ? 'utf-16' : 'utf-8';
+          return new TextDecoder(encoding).decode(bytes.subarray(1 + languageLength));
+        }
+        if (record.recordType === 'url' && bytes.length){
+          const prefixes = ['', 'http://www.', 'https://www.', 'http://', 'https://', 'tel:', 'mailto:', 'ftp://anonymous:anonymous@', 'ftp://ftp.', 'ftps://', 'sftp://', 'smb://', 'nfs://', 'ftp://', 'dav://', 'news:', 'telnet://', 'imap:', 'rtsp://', 'urn:', 'pop:', 'sip:', 'sips:', 'tftp:', 'btspp://', 'btl2cap://', 'btgoep://', 'tcpobex://', 'irdaobex://', 'file://', 'urn:epc:id:', 'urn:epc:tag:', 'urn:epc:pat:', 'urn:epc:raw:', 'urn:epc:', 'urn:nfc:'];
+          return (prefixes[bytes[0]] || '') + decoder.decode(bytes.subarray(1));
+        }
+        if (record.recordType === 'mime') return `[${record.mediaType || 'MIME'}] ${bytes.length} bytes`;
+        return 'HEX: ' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ');
+      }
+
+      function showRead(read){
+        latestRead = read;
+        result.hidden = false;
+        document.getElementById('result-title').textContent = read.manual ? 'MANUAL RECORD' : 'LAST TAG';
+        tagMeta.textContent = `TIME: ${read.time} · SERIAL: ${read.serial}`;
+        recordsEl.replaceChildren();
+        for (const record of read.records){
+          const card = document.createElement('div');
+          card.className = 'record';
+          const label = document.createElement('strong');
+          label.textContent = `${record.recordType}${record.mediaType ? ' · ' + record.mediaType : ''}${record.id ? ' · ID=' + record.id : ''}`;
+          const value = document.createElement('span');
+          value.textContent = record.data;
+          card.append(label, value);
+          recordsEl.append(card);
+        }
+        shareButton.hidden = false;
+      }
+
+      function readFromEvent(event){
+        const records = Array.from(event.message.records, record => ({
+          recordType: record.recordType,
+          mediaType: record.mediaType || '',
+          id: record.id || '',
+          data: decodeRecord(record),
+        }));
+        showRead({
+          serial: event.serialNumber || '(not provided)',
+          time: new Date().toLocaleString(),
+          records,
+          manual: false,
+        });
+        toast('TAG READ');
+      }
+
+      function updateStatus(){
+        if (!window.isSecureContext) status.textContent = 'HTTPS REQUIRED FOR WEB NFC. MANUAL INPUT IS AVAILABLE.';
+        else if (!('NDEFReader' in window)) status.textContent = 'WEB NFC NOT AVAILABLE IN THIS BROWSER. USE MANUAL INPUT.';
+        else status.textContent = 'READY — TAP START SCAN, THEN HOLD A TAG NEAR YOUR PHONE.';
+      }
+
+      async function startScan(){
+        if (!window.isSecureContext || !('NDEFReader' in window)){
+          toast('WEB NFC NOT AVAILABLE — USE MANUAL INPUT');
+          return;
+        }
+        try {
+          scanController = new AbortController();
+          const reader = new NDEFReader();
+          reader.addEventListener('reading', readFromEvent);
+          reader.addEventListener('readingerror', () => toast('COULD NOT READ TAG'));
+          scanController.signal.addEventListener('abort', () => {
+            scanController = null;
+            scanButton.textContent = 'START SCAN';
+            scanButton.classList.remove('active');
+            status.textContent = 'SCAN STOPPED.';
+          }, { once: true });
+          await reader.scan({ signal: scanController.signal });
+          scanButton.textContent = 'STOP SCAN';
+          scanButton.classList.add('active');
+          status.textContent = 'SCANNING — HOLD A TAG NEAR YOUR PHONE.';
+          toast('SCANNING');
+        } catch(error){
+          scanController = null;
+          scanButton.textContent = 'START SCAN';
+          scanButton.classList.remove('active');
+          status.textContent = 'SCAN FAILED: ' + (error.message || error.name || 'UNKNOWN ERROR');
+          toast('SCAN FAILED');
+        }
+      }
+
+      scanButton.addEventListener('click', () => {
+        if (scanController){ scanController.abort(); return; }
+        startScan();
+      });
+
+      function shareText(){
+        return [
+          'NFC TAG READ',
+          'TIME: ' + latestRead.time,
+          'SERIAL: ' + latestRead.serial,
+          ...latestRead.records.map(record => `${record.recordType}${record.mediaType ? ' · ' + record.mediaType : ''}${record.id ? ' · id=' + record.id : ''}: ${record.data}`),
+        ].join('\n');
+      }
+
+      async function copyText(text){
+        if (navigator.clipboard && window.isSecureContext){
+          await navigator.clipboard.writeText(text);
+          return;
+        }
+        const temporary = document.createElement('textarea');
+        temporary.value = text;
+        temporary.setAttribute('readonly', '');
+        temporary.style.position = 'fixed';
+        temporary.style.opacity = '0';
+        document.body.append(temporary);
+        temporary.select();
+        const copied = document.execCommand('copy');
+        temporary.remove();
+        if (!copied) throw new Error('Clipboard unavailable');
+      }
+
+      shareButton.addEventListener('click', async () => {
+        if (!latestRead) return;
+        const text = shareText();
+        if (navigator.share){
+          try {
+            await navigator.share({ title: 'NFC tag read', text });
+            toast('SHARED');
+            return;
+          } catch(error){
+            if (error && error.name === 'AbortError') return;
+          }
+        }
+        try {
+          await copyText(text);
+          toast('COPIED TO CLIPBOARD');
+        } catch(error){
+          toast('SHARE AND COPY UNAVAILABLE');
+        }
+      });
+
+      document.getElementById('add-manual').addEventListener('click', () => {
+        const raw = manualInput.value.trim();
+        if (!raw){ toast('ENTER OR PASTE A VALUE'); return; }
+        let recordType = 'text';
+        let data = raw;
+        if (/^https?:\/\//i.test(raw)) recordType = 'url';
+        else if (/^(?:[0-9a-f]{2}\s*)+$/i.test(raw)){
+          recordType = 'hex';
+          data = 'HEX: ' + raw.replace(/\s/g, '').toLowerCase();
+        }
+        showRead({
+          serial: '(manual)',
+          time: new Date().toLocaleString(),
+          records: [{ recordType, mediaType: '', id: '', data }],
+          manual: true,
+        });
+        toast('MANUAL RECORD ADDED');
+      });
+
+      updateStatus();
+    })();
+  </script>
+</body>
+</html>
